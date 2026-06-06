@@ -198,3 +198,93 @@ JSON body:
 | `custom_bot_id` | int | *null* | When set, runs a single match vs this bot instead of the full test suite |
 | `test_suite_id` | int | *null* | Run a specific test suite (falls back to the bot's default suite, then "Blizzard AI") |
 | `branch` | string | `""` | Git branch name — creates a worktree so the bot source is mounted from that branch |
+
+### `POST /test_lab/api/run-match-upload/`
+
+Upload a zip of bot source, then start a single match. Use this when the bot
+source lives somewhere the server can't see (e.g. a remote coding agent over
+the LAN). **multipart/form-data**:
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `test_bot_id` | int | **required** | Registered test-subject bot (Player 1) whose source this zip provides |
+| `bot_zip` | file | **required** | Zip archive of the bot source |
+| `opponent_bot_id` | int | *null* | Play this registered custom bot. When omitted, plays the Blizzard AI |
+| `difficulty` | string | `"CheatInsane"` | Blizzard AI only |
+| `opponent_race` | string | `"random"` | Blizzard AI only |
+| `opponent_build` | string | `"randombuild"` | Blizzard AI only |
+| `map_name` | string | *random* | Map to play |
+| `friendly_build` | string | `""` | Build config for the test bot |
+| `friendly_race` | string | `""` | Race override for the test bot |
+
+Each upload is extracted into its own isolated directory under
+`aiarena/bot_uploads/` and mounted **for that match only** (via
+`source_override`) — so multiple agents can run matches concurrently without
+overwriting each other or the registered `aiarena/bots/<dir>/`. Old upload
+directories are swept automatically (12h TTL). The match runs asynchronously;
+the response includes `match_id`, `status_url`, and `log_url`.
+
+> Note: `run.py`, `requirements.txt`, and `ladderbots.json` are still overlaid
+> from the registered `aiarena/bots/<dir>/`, so per-run changes to those three
+> scaffolding files are ignored — bot *logic* changes take effect normally.
+
+### `GET /test_lab/api/match/<id>/status/`
+
+Poll a match for completion. Returns JSON `{done, result, map_name,
+duration_in_game_time, start_timestamp, end_timestamp, log_url}`. `done` is
+true once `result` leaves the initial `"Pending"` state. When done, download
+the log from `GET /test_lab/log/<id>/`.
+
+## Agent-driven matches (`tools/run_match.py`)
+
+`tools/run_match.py` is a **zero-dependency, stdlib-only** CLI that drives the
+upload API end to end, so a coding agent can iterate:
+**build zip → upload + run → poll → download log → grep**.
+
+```bash
+# Sharpy/framework bot: let the bot's own packaging build the zip, then run it
+python tools/run_match.py --build-cmd "python ladder_zip.py" --zip publish/bot.zip
+
+# Upload an already-built ladder zip vs a registered custom bot on a set map
+python tools/run_match.py --zip publish/bot.zip --opponent-bot-id 2 --map "Equilibrium513AIE"
+
+# Trivial self-contained bot (no framework): naive directory walk
+python tools/run_match.py --source .
+```
+
+The tool does **not** package the bot itself — building a ladder zip is
+framework-specific and already lives in each bot's repo. Provide it via
+`--zip` (prebuilt) or `--build-cmd` (run the bot's packaging, e.g. sharpy's
+`ladder_zip.py`); a directory walk of `--source` is a fallback for trivial
+bots. It then uploads, polls, downloads the log to `match_logs/<id>.log`, and
+prints a JSON summary ending with `log_path`. `--no-wait` fires the match and
+exits without polling.
+
+Server URL and test-bot id default from the `TEST_LAB_SERVER` and
+`TEST_LAB_BOT_ID` environment variables (or `--server` / `--test-bot-id`).
+
+### Reusing it in another bot project
+
+The script is a single self-contained file. Either:
+
+- **Vendor a copy** into the bot repo (e.g. `tools/run_match.py`) and commit
+  it — version-pinned, travels with the repo, no machine setup. *(Recommended.)*
+- **Install once on PATH** (it has a shebang):
+  ```bash
+  chmod +x run_match.py
+  ln -s "$PWD/run_match.py" ~/.local/bin/run-match
+  export TEST_LAB_SERVER=http://192.168.1.15:8000
+  export TEST_LAB_BOT_ID=1   # the registered id for THIS project's bot
+  ```
+
+### Hooking it up to a coding agent
+
+The `.py` is the portable artifact; each agent host gets a thin pointer to it:
+
+- **Claude Code** — a slash command at `.claude/commands/run-match.md`
+  (included in this repo). Run it in the background to survive the ~15-minute
+  match runtime.
+- **Cursor** — a project rule at `.cursor/rules/run-match.mdc` (Cursor does
+  not read `.claude/commands/`). The Cursor agent invokes the script from its
+  terminal. Cursor has no background re-invocation, so run it in a dedicated
+  terminal or use `--no-wait` and poll/download in a later step.
