@@ -1244,6 +1244,137 @@ def api_trigger_tests(request):
         return JsonResponse({'status': 'error', 'message': str(e)}, status=500)
 
 
+@csrf_exempt
+@require_POST
+def api_run_match_upload(request):
+    """Upload a zip of bot source, then start a single match.
+
+    Multipart/form-data fields:
+      - test_bot_id (int, required): the registered test-subject bot whose
+        ``aiarena/bots/<bot_directory>/`` will be populated from the zip.
+      - bot_zip (file, required): zip archive of the bot source.
+      - opponent_bot_id (int, optional): run vs this custom bot. When omitted,
+        runs vs the Blizzard AI using race/build/difficulty below.
+      - difficulty (str, optional, default "CheatInsane"): Blizzard AI only.
+      - opponent_race (str, optional, default "random"): Blizzard AI only.
+      - opponent_build (str, optional, default "randombuild"): Blizzard AI only.
+      - map_name (str, optional): map to play (default: random server-side).
+      - friendly_build (str, optional): build config for the test bot.
+      - friendly_race (str, optional): race override for the test bot.
+
+    Returns JSON: {status, match_id, ...}. The uploaded source is extracted
+    into a per-upload isolated directory and mounted for this match only (via
+    ``source_override``), so concurrent agents never overwrite each other or
+    the registered bot. The match runs asynchronously; poll
+    ``GET /api/match/<match_id>/status/`` for completion, then fetch the log
+    from ``GET /log/<match_id>/``.
+    """
+    test_bot_id = request.POST.get('test_bot_id')
+    if not test_bot_id:
+        return JsonResponse(
+            {'status': 'error', 'message': 'test_bot_id is required'},
+            status=400,
+        )
+    test_bot = CustomBot.objects.filter(id=test_bot_id).first()
+    if test_bot is None:
+        return JsonResponse(
+            {'status': 'error', 'message': f'Test bot with id {test_bot_id} not found'},
+            status=404,
+        )
+
+    bot_zip = request.FILES.get('bot_zip')
+    if bot_zip is None:
+        return JsonResponse(
+            {'status': 'error', 'message': 'bot_zip file is required'},
+            status=400,
+        )
+
+    try:
+        upload_dir, files_written = aiarena_runner.extract_uploaded_bot(bot_zip)
+    except ValueError as e:
+        return JsonResponse({'status': 'error', 'message': str(e)}, status=400)
+    except Exception as e:
+        return JsonResponse(
+            {'status': 'error', 'message': f'Failed to extract zip: {e}'},
+            status=500,
+        )
+
+    map_name = request.POST.get('map_name', '').strip()
+    friendly_build = request.POST.get('friendly_build', '').strip()
+    friendly_race = request.POST.get('friendly_race', '').strip()
+    opponent_bot_id = request.POST.get('opponent_bot_id')
+
+    try:
+        if opponent_bot_id:
+            opponent_bot = CustomBot.objects.filter(id=opponent_bot_id).first()
+            if opponent_bot is None:
+                return JsonResponse(
+                    {'status': 'error', 'message': f'Opponent bot with id {opponent_bot_id} not found'},
+                    status=404,
+                )
+            match_id = start_custom_bot_match(
+                opponent_bot, test_bot=test_bot,
+                source_override=upload_dir,
+                friendly_build=friendly_build,
+                friendly_race=friendly_race,
+                map_name=map_name,
+            )
+            opponent_label = opponent_bot.name
+        else:
+            difficulty = request.POST.get('difficulty', 'CheatInsane').strip()
+            opponent_race = request.POST.get('opponent_race', 'random').strip()
+            opponent_build = request.POST.get('opponent_build', 'randombuild').strip()
+            match_id = start_blizzard_ai_match(
+                opponent_race, opponent_build, difficulty, test_bot,
+                source_override=upload_dir,
+                friendly_build=friendly_build,
+                friendly_race=friendly_race,
+                map_name=map_name,
+            )
+            opponent_label = f'Blizzard {opponent_race}/{opponent_build}@{difficulty}'
+    except Exception as e:
+        return JsonResponse({'status': 'error', 'message': str(e)}, status=500)
+
+    return JsonResponse({
+        'status': 'ok',
+        'match_id': match_id,
+        'test_bot': test_bot.name,
+        'upload_dir': os.path.basename(upload_dir),
+        'files_written': files_written,
+        'opponent': opponent_label,
+        'map_name': map_name or 'random',
+        'status_url': f'/test_lab/api/match/{match_id}/status/',
+        'log_url': f'/test_lab/log/{match_id}/',
+    })
+
+
+def api_match_status(request, match_id):
+    """Return JSON status for a match so clients can poll for completion.
+
+    ``done`` is true once the match has a terminal result (anything other
+    than the initial "Pending" state). When done, fetch the log from
+    ``GET /log/<match_id>/``.
+    """
+    match = Match.objects.filter(id=match_id).first()
+    if match is None:
+        return JsonResponse(
+            {'status': 'error', 'message': f'Match {match_id} not found'},
+            status=404,
+        )
+    done = match.result != 'Pending'
+    return JsonResponse({
+        'status': 'ok',
+        'match_id': match.id,
+        'done': done,
+        'result': match.result,
+        'map_name': match.map_name,
+        'duration_in_game_time': match.duration_in_game_time,
+        'start_timestamp': match.start_timestamp.isoformat() if match.start_timestamp else None,
+        'end_timestamp': match.end_timestamp.isoformat() if match.end_timestamp else None,
+        'log_url': f'/test_lab/log/{match.id}/',
+    })
+
+
 def serve_replay(request, match_id):
     """Open replay files with StarCraft 2 locally."""
     config = SystemConfig.load()
