@@ -53,6 +53,8 @@ urlpatterns = [
     # API
     path('api/trigger-tests/', views.api_trigger_tests, name='api_trigger_tests'),
     path('api/trigger-ticket-tests/', views.api_trigger_ticket_tests, name='api_trigger_ticket_tests'),
+    path('api/run-match-upload/', views.api_run_match_upload, name='api_run_match_upload'),
+    path('api/match/<int:match_id>/status/', views.api_match_status, name='api_match_status'),
 
     # Tickets
     path('tickets/', views.tickets_page, name='tickets'),

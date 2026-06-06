@@ -26,6 +26,9 @@ import shutil
 import stat
 import subprocess
 import threading
+import time
+import uuid
+import zipfile
 from typing import TYPE_CHECKING
 
 from django.utils import timezone
@@ -612,6 +615,85 @@ def validate_bot_directory(bot_dir_name: str) -> str | None:
         return f'Bot directory not found: {bot_dir_name}'
 
     return None
+
+
+# Uploaded bot sources are extracted into per-upload isolated directories so
+# that concurrent agents never overwrite each other (or the registered bot in
+# aiarena/bots/). Each match mounts its own directory via ``source_override``.
+BOT_UPLOADS_DIR = os.path.join(AIARENA_DIR, 'bot_uploads')
+
+
+def _safe_extract_zip(dest_dir: str, file_obj) -> int:
+    """Extract a zip into *dest_dir* with zip-slip protection.
+
+    Returns the number of files written. Raises ``ValueError`` on a
+    bad/corrupt/zip-slip archive.
+    """
+    dest_abs = os.path.realpath(dest_dir)
+    try:
+        zf = zipfile.ZipFile(file_obj)
+    except zipfile.BadZipFile as exc:
+        raise ValueError(f'Uploaded file is not a valid zip: {exc}') from exc
+
+    with zf:
+        if zf.testzip() is not None:
+            raise ValueError('Uploaded zip is corrupt')
+        members = [m for m in zf.namelist() if not m.endswith('/')]
+        for name in members:
+            resolved = os.path.realpath(os.path.join(dest_abs, name))
+            if resolved != dest_abs and not resolved.startswith(dest_abs + os.sep):
+                raise ValueError(f'Unsafe path in zip (zip-slip): {name!r}')
+        for name in members:
+            zf.extract(name, dest_abs)
+    return len(members)
+
+
+def extract_uploaded_bot(file_obj, max_age_hours: int = 12) -> tuple[str, int]:
+    """Extract an uploaded bot-source zip into a fresh isolated directory.
+
+    Returns ``(absolute_dir, files_written)``. The returned directory is a
+    unique path under ``aiarena/bot_uploads/`` that the caller passes to the
+    match runner as ``source_override`` so the match runs against this copy
+    only — never the shared ``aiarena/bots/<dir>/`` registration, and never
+    another concurrent upload.
+
+    Old upload directories are swept opportunistically on each call.
+    """
+    sweep_old_uploads(max_age_hours)
+    os.makedirs(BOT_UPLOADS_DIR, exist_ok=True)
+    upload_id = f"{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}"
+    dest = os.path.join(BOT_UPLOADS_DIR, upload_id)
+    os.makedirs(dest)
+    try:
+        written = _safe_extract_zip(dest, file_obj)
+    except Exception:
+        shutil.rmtree(dest, ignore_errors=True)
+        raise
+    logger.info('Extracted %d file(s) into upload dir %s', written, dest)
+    return dest, written
+
+
+def sweep_old_uploads(max_age_hours: int = 12) -> int:
+    """Delete upload directories older than *max_age_hours*. Returns count removed.
+
+    Matches finish in well under an hour, so a generous TTL safely reclaims
+    space without disturbing in-flight matches.
+    """
+    if not os.path.isdir(BOT_UPLOADS_DIR):
+        return 0
+    cutoff = time.time() - max_age_hours * 3600
+    removed = 0
+    for entry in os.listdir(BOT_UPLOADS_DIR):
+        path = os.path.join(BOT_UPLOADS_DIR, entry)
+        try:
+            if os.path.isdir(path) and os.path.getmtime(path) < cutoff:
+                shutil.rmtree(path, ignore_errors=True)
+                removed += 1
+        except OSError:
+            continue
+    if removed:
+        logger.info('Swept %d old upload dir(s) from %s', removed, BOT_UPLOADS_DIR)
+    return removed
 
 
 def apply_bot_patches(bot_dir_name: str) -> list[str]:
