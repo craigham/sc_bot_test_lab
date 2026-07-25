@@ -21,6 +21,11 @@ urlpatterns = [
     path('log/<int:match_id>/', views.serve_log, name='serve_log'),
     path('log/<int:match_id>/bot/<str:bot_name>/', views.serve_aiarena_bot_log, name='serve_aiarena_bot_log'),
 
+    # In-browser replay rendering
+    path('render/<int:match_id>/', views.render_match, name='render_match'),
+    path('render/<int:match_id>/status/', views.render_status, name='render_status'),
+    path('render/<int:match_id>/frames.gz', views.serve_render_frames, name='serve_render_frames'),
+
     # Run match actions
     path('run-match/single/', views.run_single_match, name='run_single_match'),
     path('run-match/custom/', views.run_custom_match, name='run_custom_match'),

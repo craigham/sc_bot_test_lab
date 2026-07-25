@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Rendering match {{ match_id }}</title>
+    <style>
+        body {
+            font-family: Arial, sans-serif; background: #1a1a2e; color: #e0e0e0;
+            display: flex; flex-direction: column; align-items: center; justify-content: center;
+            min-height: 100vh; margin: 0;
+        }
+        .spinner {
+            border: 4px solid #334; border-top: 4px solid #7ecfff; border-radius: 50%;
+            width: 36px; height: 36px; animation: spin 1s linear infinite; margin-bottom: 16px;
+        }
+        @keyframes spin { to { transform: rotate(360deg); } }
+        .status { font-size: 1.1em; max-width: 500px; text-align: center; }
+        .error { color: #ff6b6b; white-space: pre-wrap; }
+    </style>
+</head>
+<body>
+    <div class="spinner" id="spinner"></div>
+    <div class="status" id="status">Extracting match {{ match_id }} — this can take a few minutes for a full game...</div>
+
+    <script>
+        const statusUrl = "{% url 'render_status' match_id=match_id %}";
+        const framesUrl = "{% url 'serve_render_frames' match_id=match_id %}";
+
+        async function poll() {
+            try {
+                const res = await fetch(statusUrl);
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                const data = await res.json();
+                // Jump to the viewer as soon as any frames exist, not just once
+                // extraction fully finishes — the viewer itself keeps polling for
+                // more (see viewer.js), so there's no need to wait here.
+                if (data.status === 'done' || data.frames_written > 0) {
+                    window.location.href = `/static/sc2_viewer/index.html?frames=${encodeURIComponent(framesUrl)}`;
+                    return;
+                }
+                if (data.status === 'error') {
+                    document.getElementById('spinner').style.display = 'none';
+                    document.getElementById('status').innerHTML = `<div class="error">Render failed:\n${data.message}</div>`;
+                    return;
+                }
+            } catch (err) {
+                console.error(err);
+            }
+            setTimeout(poll, 3000);
+        }
+        poll();
+    </script>
+</body>
+</html>

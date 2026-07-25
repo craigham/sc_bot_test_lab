@@ -466,7 +466,7 @@ tr:nth-child(even) { background-color: #f2f2f2; }
             </td>
             <td>{{ match.start_timestamp|date:"Y-m-d H:i" }}</td>
             <td>
-                <a class="action-link" href="{% url 'serve_replay' match.id %}" title="Open replay in SC2">Replay</a>
+                <a class="action-link" href="{% url 'render_match' match.id %}" target="_blank" title="Render replay in browser">Replay</a>
                 <a class="action-link" href="{% url 'serve_log' match.id %}" target="_blank" title="View docker log">Log</a>
                 {% if match.opponent_commit_hash %}
                     <a class="action-link" href="{% url 'serve_aiarena_bot_log' match.id match.test_bot_directory %}" target="_blank" title="{{ match.test_bot_name }} stderr">{{ match.test_bot_name }}</a>

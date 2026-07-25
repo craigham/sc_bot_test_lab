@@ -1,4 +1,5 @@
 import glob
+import json
 import logging
 import os
 import random
@@ -1393,28 +1394,198 @@ def api_match_status(request, match_id):
     })
 
 
+def _resolve_replay_path(match_id) -> str | None:
+    """Return the on-disk .SC2Replay path for a match, or None.
+
+    Checks the aiarena run directory first, then falls back to the
+    single-container (vs-Blizzard-AI) directory.
+    """
+    replay_path = aiarena_runner.get_replay_path(match_id)
+    if replay_path:
+        return replay_path
+
+    replay_dir = _get_logs_dir()
+    replay_pattern = os.path.join(replay_dir, f"{match_id}_*.SC2Replay")
+    replay_files = glob.glob(replay_pattern)
+    return replay_files[0] if replay_files else None
+
+
 def serve_replay(request, match_id):
     """Open replay files with StarCraft 2 locally."""
     config = SystemConfig.load()
     sc2_switcher = config.sc2_switcher_path
 
-    # Check aiarena run directory first
-    replay_path = aiarena_runner.get_replay_path(match_id)
-    if replay_path:
-        subprocess.Popen([sc2_switcher, replay_path])
-        return HttpResponse(status=204)
-
-    # Fall back to single-container directory
-    replay_dir = _get_logs_dir()
-    replay_pattern = os.path.join(replay_dir, f"{match_id}_*.SC2Replay")
-    replay_files = glob.glob(replay_pattern)
-    
-    if not replay_files:
+    file_path = _resolve_replay_path(match_id)
+    if not file_path:
         raise Http404("Replay file not found")
-    
-    file_path = replay_files[0]
+
     subprocess.Popen([sc2_switcher, file_path])
     return HttpResponse(status=204)
+
+
+# ---------------------------------------------------------------------------
+# In-browser replay rendering (sc2-game-renderer)
+# ---------------------------------------------------------------------------
+# Extracts a match's replay into a frame file via sc2-game-renderer's Docker
+# `extract` stage, then serves it to the interactive canvas viewer (see
+# https://github.com/craigham/sc2-game-renderer, viewer/README.md). Player id
+# is always 1 here — the test bot is always Player 1 in both match layouts
+# (confirmed against real logs: "Player 1 - TBone").
+
+RENDERER_DIR = "/home/craigh/sc2-game-renderer"
+RENDERER_IMAGE = "sc2-extract:4.10"
+RENDERS_DIR = os.path.join(os.path.dirname(__file__), 'renders')
+
+_render_jobs: dict[int, dict] = {}
+_render_jobs_lock = threading.Lock()
+
+
+def _render_frame_file_path(match_id: int) -> str:
+    return os.path.join(RENDERS_DIR, str(match_id), 'frames.jsonl.gz')
+
+
+def _render_tmp_path(match_id: int) -> str:
+    """Plain, uncompressed frames written so far — see FrameFileWriter in
+    sc2-game-renderer's frame_file.py. Exists only while extraction is running.
+    """
+    return _render_frame_file_path(match_id) + '.tmp'
+
+
+def _render_progress_path(match_id: int) -> str:
+    return _render_frame_file_path(match_id) + '.progress.json'
+
+
+def _read_render_progress(match_id: int) -> dict | None:
+    """Small, frequently-rewritten sidecar FrameFileWriter updates as it goes —
+    lets status/progress be reported without touching the (possibly large,
+    possibly mid-write) frame file itself. None if extraction hasn't started
+    writing yet, or the sidecar is mid-rewrite (atomic, so this is rare and
+    self-heals on the next call).
+    """
+    try:
+        with open(_render_progress_path(match_id)) as f:
+            return json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _start_render_job(match_id: int, replay_path: str) -> None:
+    """Kick off a background extraction job for a match's replay, unless one
+    is already running. Mirrors _launch_sc_docker_match's pattern (a daemon
+    thread runs the subprocess, shared state tracks progress) rather than
+    introducing separate job-queue infra.
+    """
+    with _render_jobs_lock:
+        existing = _render_jobs.get(match_id)
+        if existing is not None and existing['status'] == 'running':
+            return
+        _render_jobs[match_id] = {'status': 'running', 'message': ''}
+
+    def _run():
+        out_path = _render_frame_file_path(match_id)
+        os.makedirs(os.path.dirname(out_path), exist_ok=True)
+        config = SystemConfig.load()
+        command = [
+            os.path.join(RENDERER_DIR, 'docker', 'run-extract.sh'),
+            '--replay', replay_path,
+            '--player', '1',
+            '--out', out_path,
+            '--maps-dir', config.sc2_maps_path,
+            '--image', RENDERER_IMAGE,
+        ]
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, timeout=1800)
+            if result.returncode != 0:
+                logger.error('render match %d: extract failed:\n%s', match_id, result.stderr[-2000:])
+                with _render_jobs_lock:
+                    _render_jobs[match_id] = {
+                        'status': 'error',
+                        'message': (result.stderr.strip().splitlines() or ['extract failed'])[-1],
+                    }
+                return
+            with _render_jobs_lock:
+                _render_jobs[match_id] = {'status': 'done', 'message': ''}
+        except Exception as e:
+            logger.exception('render match %d: error', match_id)
+            with _render_jobs_lock:
+                _render_jobs[match_id] = {'status': 'error', 'message': str(e)}
+
+    thread = threading.Thread(target=_run, daemon=True)
+    thread.start()
+
+
+def render_match(request, match_id):
+    """Show a match's replay in the interactive browser viewer.
+
+    Extracts frames via sc2-game-renderer's Docker pipeline (cached on disk
+    per match). Redirects straight to the viewer as soon as any frames exist
+    at all — not just once extraction fully finishes — since the viewer polls
+    for more itself (see viewer.js's live-extraction handling); only shows the
+    polling page for the brief window before the first frame lands (mostly
+    SC2's own boot time, which streaming can't shorten).
+    """
+    replay_path = _resolve_replay_path(match_id)
+    if not replay_path:
+        raise Http404("Replay file not found")
+
+    if os.path.isfile(_render_frame_file_path(match_id)):
+        frames_url = reverse('serve_render_frames', args=[match_id])
+        return redirect(f"/static/sc2_viewer/index.html?frames={frames_url}")
+
+    progress = _read_render_progress(match_id)
+    if progress is not None and progress.get('frames_written', 0) > 0:
+        frames_url = reverse('serve_render_frames', args=[match_id])
+        return redirect(f"/static/sc2_viewer/index.html?frames={frames_url}")
+
+    with _render_jobs_lock:
+        job = _render_jobs.get(match_id)
+    if job is None or job['status'] == 'error':
+        _start_render_job(match_id, replay_path)
+
+    return render(request, 'test_lab/render.html', {'match_id': match_id})
+
+
+def render_status(request, match_id):
+    """JSON status for the render polling page: {status, frames_written, message}."""
+    progress = _read_render_progress(match_id)
+
+    if os.path.isfile(_render_frame_file_path(match_id)):
+        frames_written = progress['frames_written'] if progress else 0
+        return JsonResponse({'status': 'done', 'frames_written': frames_written, 'message': ''})
+
+    if progress is not None:
+        if progress.get('error'):
+            return JsonResponse({
+                'status': 'error', 'frames_written': progress['frames_written'], 'message': progress['error'],
+            })
+        return JsonResponse({'status': 'running', 'frames_written': progress['frames_written'], 'message': ''})
+
+    with _render_jobs_lock:
+        job = _render_jobs.get(match_id)
+    if job is None:
+        raise Http404("No render job for this match")
+    return JsonResponse({'status': job['status'], 'frames_written': 0, 'message': job['message']})
+
+
+def serve_render_frames(request, match_id):
+    """Serve the frame file for the interactive viewer — the finalized,
+    gzip-compressed frames.jsonl.gz once extraction is done, or the plain,
+    uncompressed frames written so far while it's still running (see
+    FrameFileWriter in sc2-game-renderer's frame_file.py). Content-Type tells
+    the viewer which one it got: it must not try to gunzip plain text, and
+    must not try to read gzip bytes as text.
+    """
+    from django.http import FileResponse
+
+    final_path = _render_frame_file_path(match_id)
+    if os.path.isfile(final_path):
+        return FileResponse(open(final_path, 'rb'), content_type='application/gzip')
+
+    tmp_path = _render_tmp_path(match_id)
+    if os.path.isfile(tmp_path):
+        return FileResponse(open(tmp_path, 'rb'), content_type='application/x-ndjson')
+
+    raise Http404("Frame file not ready")
 
 def serve_log(request, match_id):
     """Serve the main log file for a match.

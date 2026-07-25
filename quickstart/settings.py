@@ -106,4 +106,10 @@ USE_I18N = True
 USE_TZ = True
 
 STATIC_URL = 'static/'
+# Serves sc2-game-renderer's viewer/ (index.html, viewer.js/css, data/*.js) directly
+# from its deployed checkout at /static/sc2_viewer/... — no copying, one source of
+# truth. Used by the render_match view (views.py) for in-browser replay rendering.
+STATICFILES_DIRS = [
+    ('sc2_viewer', '/home/craigh/sc2-game-renderer/viewer'),
+]
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'

@@ -195,7 +195,7 @@ thead tr:nth-child(2) th { top: 41px; }
                             <span title="{% if match_data.result == 'Queued' %}Waiting for capacity{% else %}Match in progress or stuck — no replay yet{% endif %}">{{ match_data.id }}</span>
                             {% if match_data.result == 'Queued' %}<span>🕐</span>{% elif match_data.opponent_bot or match_data.opponent_commit_hash %}<a href="{% url 'serve_aiarena_bot_log' match_id=match_data.id bot_name=match_data.test_bot_directory %}" target="_blank" class="checkmark-link" title="View log (may be empty if match hasn't started)">⏳</a>{% else %}<a href="{% url 'serve_log' match_id=match_data.id %}" target="_blank" class="checkmark-link" title="View log">⏳</a>{% endif %}
                         {% else %}
-                            <a href="{% url 'serve_replay' match_id=match_data.id %}" class="checkmark-link">{{ match_data.id }}</a>
+                            <a href="{% url 'render_match' match_id=match_data.id %}" target="_blank" class="checkmark-link">{{ match_data.id }}</a>
                             {% if match_data.opponent_bot or match_data.opponent_commit_hash %}<a href="{% url 'serve_aiarena_bot_log' match_id=match_data.id bot_name=match_data.test_bot_directory %}" target="_blank" class="checkmark-link">{{ match_data.duration_in_game_time|format_duration }}</a>{% else %}<a href="{% url 'serve_log' match_id=match_data.id %}" target="_blank" class="checkmark-link">{{ match_data.duration_in_game_time|format_duration }}</a>{% endif %}{% if match_data.is_best_time %} <span title="Fastest win or slowest loss on map">⭐</span>{% endif %}
                         {% endif %}<br>
                         <small>{{ match_data.map_name }}</small>
