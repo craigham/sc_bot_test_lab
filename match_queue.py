@@ -26,6 +26,8 @@ from datetime import timedelta
 
 from django.utils import timezone
 
+from . import aiarena_runner, sc_docker_runner
+
 logger = logging.getLogger('test_lab')
 
 # In-memory registry of queued match launchers.
@@ -224,7 +226,7 @@ def _rebuild_launcher(match) -> Callable[[], None] | None:
         return _launch_aiarena
 
     # --- Single-container matches (all use a single docker-compose.yml) ---
-    from .views import DOCKER_COMPOSE_PATH, _get_logs_dir
+    from .views import AIARENA_COMPOSE_PATH, _get_logs_dir
     os.makedirs(_get_logs_dir(), exist_ok=True)
 
     if match.replay_test_id:
@@ -272,7 +274,7 @@ def _add_bot_volume_mounts(command: list[str], match) -> None:
 
 def _rebuild_blizzard_ai_launcher(match) -> Callable[[], None]:
     """Rebuild launcher for a Blizzard AI match."""
-    from .views import DOCKER_COMPOSE_PATH, _get_logs_dir
+    from .views import AIARENA_COMPOSE_PATH, _get_logs_dir
 
     match_id = match.id
     race = match.opponent_race.lower()
@@ -281,7 +283,9 @@ def _rebuild_blizzard_ai_launcher(match) -> Callable[[], None]:
     log_file_path = os.path.join(_get_logs_dir(), f'{match_id}_{race}_{build}.log')
 
     command = [
-        'docker', 'compose', '-p', f'match_{match_id}',
+        'docker', 'compose',
+        '-f', 'docker-compose.vs_computer.yml',
+        '-p', f'match_{match_id}',
         'run', '--rm', '--no-deps',
         '-e', f'RACE={race}',
         '-e', f'BUILD={build}',
@@ -296,12 +300,12 @@ def _rebuild_blizzard_ai_launcher(match) -> Callable[[], None]:
     command.append('bot')
 
     logger.info('Match %d: rebuilding Blizzard AI launcher (%s %s)', match_id, race, build)
-    return _make_sc_docker_launcher(match_id, command, DOCKER_COMPOSE_PATH, log_file_path)
+    return sc_docker_runner.make_launcher(match_id, command, AIARENA_COMPOSE_PATH, log_file_path)
 
 
 def _rebuild_replay_test_launcher(match) -> Callable[[], None] | None:
     """Rebuild launcher for a replay-test match."""
-    from .views import DOCKER_COMPOSE_PATH, _get_logs_dir
+    from .views import AIARENA_COMPOSE_PATH, _get_logs_dir
 
     match_id = match.id
     rt = match.replay_test
@@ -324,7 +328,9 @@ def _rebuild_replay_test_launcher(match) -> Callable[[], None] | None:
     log_file_path = os.path.join(_get_logs_dir(), f'{match_id}_replay_test.log')
 
     command = [
-        'docker', 'compose', '-p', f'match_{match_id}',
+        'docker', 'compose',
+        '-f', 'docker-compose.vs_computer.yml',
+        '-p', f'match_{match_id}',
         'run', '--rm', '--no-deps',
         '-e', f'REPLAY_PATH={container_replay_path}',
         '-e', f'TAKEOVER_GAME_LOOP={game_loop}',
@@ -348,25 +354,4 @@ def _rebuild_replay_test_launcher(match) -> Callable[[], None] | None:
     command += ['bot', 'bash', '/root/runner/run_docker_continue_replay.sh']
 
     logger.info('Match %d: rebuilding replay-test launcher (%s)', match_id, rt.name)
-    return _make_sc_docker_launcher(match_id, command, DOCKER_COMPOSE_PATH, log_file_path)
-
-
-def _make_sc_docker_launcher(
-    match_id: int, command: list[str], cwd: str, log_file_path: str,
-) -> Callable[[], None]:
-    """Create a launcher closure for a single-container Docker match."""
-    def _launcher():
-        def _run():
-            try:
-                with open(log_file_path, 'w') as log:
-                    proc = subprocess.Popen(command, cwd=cwd, stdout=log, stderr=log)
-                proc.wait(timeout=7200)
-            except Exception:
-                logger.exception('Single-container match %d: error', match_id)
-            finally:
-                notify_match_finished()
-
-        thread = threading.Thread(target=_run, daemon=True)
-        thread.start()
-
-    return _launcher
+    return sc_docker_runner.make_launcher(match_id, command, AIARENA_COMPOSE_PATH, log_file_path)

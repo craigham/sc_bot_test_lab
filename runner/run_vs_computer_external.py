@@ -50,6 +50,10 @@ import s2clientprotocol.sc2api_pb2 as sc_pb
 
 # Max seconds to wait for the bot process after game is expected to end.
 _BOT_PROCESS_TIMEOUT = 1800
+# Max seconds for SC2 reconnect / observation / replay after bot exits cleanly.
+_SC2_CLEANUP_TIMEOUT = 60.0
+# Max seconds for SC2 connection close and process kill during shutdown.
+_SC2_SHUTDOWN_TIMEOUT = 30.0
 
 # SC2 proto race values
 _RACE_NAME_TO_PROTO = {
@@ -226,6 +230,79 @@ def _build_bot_command(
         raise RuntimeError(f"Unsupported bot type: {bot_type}")
 
 
+async def _collect_sc2_result(
+    sc2_proc: SC2Process,
+    controller,
+    replay_path: str,
+) -> tuple[str | None, int | None]:
+    """Reconnect to SC2, read the result, and save the replay."""
+    game_result: str | None = None
+    game_duration: int | None = None
+
+    sc2_proc._session = aiohttp.ClientSession()
+    try:
+        sc2_proc._ws = await sc2_proc._session.ws_connect(
+            sc2_proc.ws_url,
+            timeout=aiohttp.ClientWSTimeout(ws_close=10),
+        )
+        controller._ws = sc2_proc._ws
+
+        obs_resp = await controller._execute(
+            observation=sc_pb.RequestObservation(),
+        )
+        if obs_resp.observation.player_result:
+            for pr in obs_resp.observation.player_result:
+                if pr.player_id == 1:
+                    game_result = Result(pr.result).name
+                    logger.info(f"SC2 reported result for player 1: {game_result}")
+                    break
+
+        game_loop = obs_resp.observation.observation.game_loop
+        if game_loop:
+            game_duration = int(game_loop / 22.4)
+            logger.info(f"Game duration: {game_duration}s ({game_loop} loops)")
+
+        save_resp = await controller._execute(
+            save_replay=sc_pb.RequestSaveReplay(),
+        )
+        if save_resp.save_replay.data:
+            os.makedirs(os.path.dirname(replay_path), exist_ok=True)
+            with open(replay_path, "wb") as f:
+                f.write(save_resp.save_replay.data)
+            logger.info(f"Replay saved to {replay_path}")
+    finally:
+        if sc2_proc._session is not None and not sc2_proc._session.closed:
+            await sc2_proc._session.close()
+
+    return game_result, game_duration
+
+
+async def _safe_close_sc2(sc2_proc: SC2Process) -> None:
+    try:
+        await sc2_proc._close_connection()
+    except Exception:
+        logger.debug("SC2 connection close failed", exc_info=True)
+
+
+async def _safe_kill_sc2() -> None:
+    try:
+        await asyncio.to_thread(KillSwitch.kill_all)
+    except Exception:
+        logger.debug("SC2 kill_all failed", exc_info=True)
+
+
+async def _shutdown_sc2(sc2_proc: SC2Process) -> None:
+    """Close the SC2 websocket and kill lingering SC2 processes."""
+    try:
+        await asyncio.wait_for(_safe_close_sc2(sc2_proc), timeout=_SC2_SHUTDOWN_TIMEOUT)
+    except asyncio.TimeoutError:
+        logger.warning("SC2 connection close timed out")
+    try:
+        await asyncio.wait_for(_safe_kill_sc2(), timeout=_SC2_SHUTDOWN_TIMEOUT)
+    except asyncio.TimeoutError:
+        logger.warning("SC2 process kill timed out")
+
+
 async def _run_match(bot_type: str) -> tuple[str, int | None]:
     """Launch SC2, create the game, run the bot, and return the result and duration.
 
@@ -250,28 +327,32 @@ async def _run_match(bot_type: str) -> tuple[str, int | None]:
     map_data = maps.get(map_name)
     replay_path = f"/root/replays/{match_id}_{map_name}_{race_env}-{build_env}.SC2Replay"
 
-    # Manually manage SC2Process so we can disconnect between createGame
-    # and bot spawn (SC2 only allows one WebSocket client at a time).
     sc2_proc = SC2Process()
     patches: list[tuple[str, str | None]] = []
+    exit_code = -1
+    bot_output_lines: list[str] = []
+    bot_timed_out = False
+    game_result: str | None = None
+    game_duration: int | None = None
+
     try:
         controller = await sc2_proc.__aenter__()
         sc2_port = sc2_proc._port
 
-        # Create the game: one Participant (the external bot) + one Computer
         req = sc_pb.RequestCreateGame(
             local_map=sc_pb.LocalMap(map_path=str(map_data.relative_path)),
             realtime=False,
         )
 
-        # Player 1: the external bot (Participant)
         p1 = req.player_setup.add()
         p1.type = sc_pb.Participant
 
-        # Player 2: Computer opponent
         p2 = req.player_setup.add()
         p2.type = sc_pb.Computer
         p2.race = opponent_race.value
+        print(f"opponent_race: {opponent_race.value}")
+        print(f"difficulty: {difficulty.value}")
+        print(f"opponent_build: {opponent_build.value}")
         p2.difficulty = difficulty.value
         p2.ai_build = opponent_build.value
 
@@ -283,15 +364,12 @@ async def _run_match(bot_type: str) -> tuple[str, int | None]:
                 err += f": {result.create_game.error_details}"
             raise RuntimeError(err)
 
-        # Disconnect Python's WebSocket so the bot can connect to SC2
         logger.info(f"Game created on port {sc2_port}. Releasing WebSocket for bot.")
         await sc2_proc._close_connection()
 
-        # For Node.js bots: patch joinGame to omit multi-player port config
         if bot_type == "nodejs":
             patches = _patch_nodejs_for_vs_computer(bot_dir, lb_info)
 
-        # set for bots to use if they want to write match events to the database
         os.environ["TEST_MATCH_ID"] = match_id
 
         cmd = _build_bot_command(bot_dir, lb_info, sc2_port, bot_type)
@@ -303,10 +381,6 @@ async def _run_match(bot_type: str) -> tuple[str, int | None]:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
         )
-
-        # Stream bot output with a global timeout so a hanging bot
-        # doesn't block the container forever.
-        bot_output_lines: list[str] = []
 
         async def _stream_and_wait() -> int:
             assert bot_proc.stdout is not None
@@ -322,85 +396,58 @@ async def _run_match(bot_type: str) -> tuple[str, int | None]:
                 _stream_and_wait(), timeout=_BOT_PROCESS_TIMEOUT,
             )
         except asyncio.TimeoutError:
+            bot_timed_out = True
             logger.warning("Bot process did not exit in time — killing")
             bot_proc.kill()
             await bot_proc.wait()
             exit_code = -1
         logger.info(f"Bot process exited with code {exit_code}")
 
-        # Reconnect to SC2 to query the game result and save the replay.
-        # The external bot has disconnected, so we can reclaim the WebSocket.
-        game_result: str | None = None
-        game_duration: int | None = None
-        try:
-            sc2_proc._session = aiohttp.ClientSession()
-            sc2_proc._ws = await sc2_proc._session.ws_connect(
-                sc2_proc.ws_url,
-                timeout=aiohttp.ClientWSTimeout(ws_close=10),
-            )
-            controller._ws = sc2_proc._ws
-
-            # Query observation — player_result is populated once the game ends
-            obs_resp = await controller._execute(
-                observation=sc_pb.RequestObservation(),
-            )
-            if obs_resp.observation.player_result:
-                for pr in obs_resp.observation.player_result:
-                    if pr.player_id == 1:  # the external bot is player 1
-                        game_result = Result(pr.result).name
-                        logger.info(f"SC2 reported result for player 1: {game_result}")
-                        break
-
-            # Extract game duration from the observation
-            game_loop = obs_resp.observation.observation.game_loop
-            if game_loop:
-                game_duration = int(game_loop / 22.4)
-                logger.info(f"Game duration: {game_duration}s ({game_loop} loops)")
-
-            # Save replay
-            save_resp = await controller._execute(
-                save_replay=sc_pb.RequestSaveReplay(),
-            )
-            if save_resp.save_replay.data:
-                os.makedirs(os.path.dirname(replay_path), exist_ok=True)
-                with open(replay_path, "wb") as f:
-                    f.write(save_resp.save_replay.data)
-                logger.info(f"Replay saved to {replay_path}")
-        except Exception:
-            logger.warning("Could not reconnect to SC2 (may have already quit)",
-                           exc_info=True)
+        if bot_timed_out:
+            logger.info("Skipping SC2 reconnect after bot timeout")
+        else:
+            try:
+                game_result, game_duration = await asyncio.wait_for(
+                    _collect_sc2_result(sc2_proc, controller, replay_path),
+                    timeout=_SC2_CLEANUP_TIMEOUT,
+                )
+            except asyncio.TimeoutError:
+                logger.warning("SC2 result collection timed out")
+            except Exception:
+                logger.warning(
+                    "Could not reconnect to SC2 (may have already quit)",
+                    exc_info=True,
+                )
 
     finally:
         _rollback_patches(patches)
-        await sc2_proc._close_connection()
-        KillSwitch.kill_all()
+        await _shutdown_sc2(sc2_proc)
 
-    # Prefer the authoritative SC2 result; fall back to log parsing
-    result = game_result if game_result else _parse_external_result(exit_code, bot_output_lines)
+    result = game_result if game_result else _parse_external_result(
+        exit_code, bot_output_lines, allow_log_on_failure=bot_timed_out,
+    )
     return result, game_duration
 
 
-def _parse_external_result(exit_code: int, output_lines: list[str]) -> str:
-    """Fallback result detection when SC2 observation is unavailable.
-
-    Only used if we couldn't reconnect to SC2 after the game to query the
-    authoritative player_result via RequestObservation.
-    """
-    if exit_code != 0:
-        return "Crash"
-
-    # Scan output for clues (last 50 lines to avoid long games)
+def _parse_external_result(
+    exit_code: int,
+    output_lines: list[str],
+    *,
+    allow_log_on_failure: bool = False,
+) -> str:
+    """Fallback result detection when SC2 observation is unavailable."""
     tail = output_lines[-50:] if len(output_lines) > 50 else output_lines
     for line in reversed(tail):
         low = line.lower().strip()
-        # Some bots print explicit result
         if "victory" in low and "defeat" not in low:
             return "Victory"
         if "defeat" in low and "victory" not in low:
             return "Defeat"
 
-    # Bot exited cleanly — could be victory or defeat
-    return "Unknown"
+    if exit_code != 0 and not allow_log_on_failure:
+        return "Crash"
+
+    return "Unknown" if exit_code == 0 else "Crash"
 
 
 def main(bot_type: str) -> None:
@@ -420,7 +467,6 @@ def main(bot_type: str) -> None:
     print(f"MATCH_RESULT:{result_str}", flush=True)
     if duration is not None:
         print(f"MATCH_DURATION:{duration}", flush=True)
-    # For external bots, report the configured race (can't detect resolved Random)
     bot_race_name = os.environ.get('BOT_RACE', '')
     if bot_race_name:
         print(f"BOT_RACE:{bot_race_name}", flush=True)

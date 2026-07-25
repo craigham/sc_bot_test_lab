@@ -1,5 +1,6 @@
 *.pyc
 .env
+venv
 replay_test_files
 aiarena/blizzard_ai_runs
 aiarena/bot_uploads
