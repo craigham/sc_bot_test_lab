@@ -1528,14 +1528,28 @@ def render_match(request, match_id):
     if not replay_path:
         raise Http404("Replay file not found")
 
+    # Player 1 is always the test bot (see module docstring above) — its stderr.log
+    # is what the viewer's log panel wants. Same routing run_match.html/results.html
+    # use: serve_aiarena_bot_log only resolves aiarena run-dir logs (custom-bot /
+    # past-version opponents), so vs-Blizzard-AI matches — which never get an
+    # aiarena run dir — need the plain serve_log route instead.
+    match = Match.objects.filter(id=match_id).first()
+    log_param = ""
+    if match is not None:
+        if match.opponent_bot or match.opponent_commit_hash:
+            log_url = reverse('serve_aiarena_bot_log', args=[match_id, match.test_bot_directory])
+        else:
+            log_url = reverse('serve_log', args=[match_id])
+        log_param = f"&log={log_url}"
+
     if os.path.isfile(_render_frame_file_path(match_id)):
         frames_url = reverse('serve_render_frames', args=[match_id])
-        return redirect(f"/static/sc2_viewer/index.html?frames={frames_url}")
+        return redirect(f"/static/sc2_viewer/index.html?frames={frames_url}{log_param}")
 
     progress = _read_render_progress(match_id)
     if progress is not None and progress.get('frames_written', 0) > 0:
         frames_url = reverse('serve_render_frames', args=[match_id])
-        return redirect(f"/static/sc2_viewer/index.html?frames={frames_url}")
+        return redirect(f"/static/sc2_viewer/index.html?frames={frames_url}{log_param}")
 
     with _render_jobs_lock:
         job = _render_jobs.get(match_id)
