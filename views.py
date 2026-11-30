@@ -1364,6 +1364,7 @@ def api_run_match_upload(request):
         'map_name': map_name or 'random',
         'status_url': f'/test_lab/api/match/{match_id}/status/',
         'log_url': f'/test_lab/log/{match_id}/',
+        'replay_url': f'/test_lab/replay/{match_id}/file/',
     })
 
 
@@ -1391,6 +1392,7 @@ def api_match_status(request, match_id):
         'start_timestamp': match.start_timestamp.isoformat() if match.start_timestamp else None,
         'end_timestamp': match.end_timestamp.isoformat() if match.end_timestamp else None,
         'log_url': f'/test_lab/log/{match.id}/',
+        'replay_url': f'/test_lab/replay/{match.id}/file/',
     })
 
 
@@ -1408,6 +1410,27 @@ def _resolve_replay_path(match_id) -> str | None:
     replay_pattern = os.path.join(replay_dir, f"{match_id}_*.SC2Replay")
     replay_files = glob.glob(replay_pattern)
     return replay_files[0] if replay_files else None
+
+
+def serve_replay_file(request, match_id):
+    """Download the .SC2Replay for a match (fog-true analysis).
+
+    Distinct from ``serve_replay``, which opens StarCraft locally and returns 204.
+    """
+    from django.http import FileResponse
+
+    file_path = _resolve_replay_path(match_id)
+    if not file_path:
+        raise Http404("Replay file not found")
+
+    response = FileResponse(
+        open(file_path, 'rb'),
+        content_type='application/octet-stream',
+    )
+    response['Content-Disposition'] = (
+        f'attachment; filename="{os.path.basename(file_path)}"'
+    )
+    return response
 
 
 def serve_replay(request, match_id):

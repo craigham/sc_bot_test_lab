@@ -18,6 +18,7 @@ urlpatterns = [
 
     # Serve files
     path('replay/<int:match_id>/', views.serve_replay, name='serve_replay'),
+    path('replay/<int:match_id>/file/', views.serve_replay_file, name='serve_replay_file'),
     path('log/<int:match_id>/', views.serve_log, name='serve_log'),
     path('log/<int:match_id>/bot/<str:bot_name>/', views.serve_aiarena_bot_log, name='serve_aiarena_bot_log'),
 
