@@ -29,6 +29,7 @@ import sys
 logger = logging.getLogger(__name__)
 
 from config import BUILD_DICT, DIFFICULTY_DICT, RACE_DICT
+from opponent_keys import normalize_opponent_key
 from replay_continuation import run_game_from_replay
 from sc2.data import Difficulty, Race, Result
 from sc2.player import Bot, Computer
@@ -87,8 +88,8 @@ def main() -> str:
 
     takeover_game_loop = int(takeover_loop_str)
     difficulty: Difficulty = DIFFICULTY_DICT.get(difficulty_env, DIFFICULTY_DICT[None])
-    ai_build = BUILD_DICT.get(build_env, BUILD_DICT[None])
-    race = RACE_DICT.get(race_env, RACE_DICT[None])
+    ai_build = BUILD_DICT.get(normalize_opponent_key(build_env), BUILD_DICT[None])
+    race = RACE_DICT.get(normalize_opponent_key(race_env), RACE_DICT[None])
 
     logger.info(f"Continue from replay: {replay_path}")
     logger.info(f"Takeover at game loop: {takeover_game_loop} (~{takeover_game_loop / 22.4:.0f}s)")

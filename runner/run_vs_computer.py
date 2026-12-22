@@ -29,6 +29,7 @@ import os
 logger = logging.getLogger(__name__)
 
 from config import BUILD_DICT, DIFFICULTY_DICT, RACE_DICT
+from opponent_keys import normalize_opponent_key
 from sc2 import maps
 from sc2.data import Race, Result
 from sc2.main import run_game
@@ -96,8 +97,8 @@ def main() -> str:
 
     bot_race = RACE_DICT.get(bot_race_name.lower(), Race[bot_race_name])
 
-    opponent_race = RACE_DICT.get(race, RACE_DICT[None])
-    opponent_build = BUILD_DICT.get(build, BUILD_DICT[None])
+    opponent_race = RACE_DICT.get(normalize_opponent_key(race), RACE_DICT[None])
+    opponent_build = BUILD_DICT.get(normalize_opponent_key(build), BUILD_DICT[None])
     difficulty = DIFFICULTY_DICT.get(difficulty_env, DIFFICULTY_DICT[None])
 
     map_data = maps.get(map_name)

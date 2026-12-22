@@ -2,6 +2,7 @@ from django.conf import settings
 from django.test import SimpleTestCase
 
 from test_lab.quickstart.settings import parse_comma_separated_origins
+from test_lab.runner.opponent_keys import resolve_opponent_race_build
 
 
 class CsrfProxySettingsTests(SimpleTestCase):
@@ -31,3 +32,12 @@ class CsrfProxySettingsTests(SimpleTestCase):
         self.assertEqual(parse_comma_separated_origins(None), [])
         self.assertEqual(parse_comma_separated_origins(''), [])
         self.assertEqual(parse_comma_separated_origins('  ,  , '), [])
+
+
+class OpponentRaceBuildLookupTests(SimpleTestCase):
+    """Blizzard AI race/build keys must match lowercase runner dicts."""
+
+    def test_protoss_macro_resolves_to_lowercase_keys(self):
+        race, build = resolve_opponent_race_build('Protoss', 'Macro')
+        self.assertEqual(race, 'protoss')
+        self.assertEqual(build, 'macro')

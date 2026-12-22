@@ -35,6 +35,7 @@ import aiohttp
 logger = logging.getLogger(__name__)
 
 from config import BUILD_DICT, DIFFICULTY_DICT, RACE_DICT
+from opponent_keys import normalize_opponent_key
 from sc2 import maps
 from sc2.data import Race, Result
 from sc2.player import Computer
@@ -320,8 +321,8 @@ async def _run_match(bot_type: str) -> tuple[str, int | None]:
 
     lb_info = _read_ladderbots(bot_dir)
 
-    opponent_race = RACE_DICT.get(race_env, RACE_DICT[None])
-    opponent_build = BUILD_DICT.get(build_env, BUILD_DICT[None])
+    opponent_race = RACE_DICT.get(normalize_opponent_key(race_env), RACE_DICT[None])
+    opponent_build = BUILD_DICT.get(normalize_opponent_key(build_env), BUILD_DICT[None])
     difficulty = DIFFICULTY_DICT.get(difficulty_env, DIFFICULTY_DICT[None])
 
     map_data = maps.get(map_name)
