@@ -20,6 +20,7 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
 
 from . import aiarena_runner, bot_versions, match_queue, prompt_generator, worktrees
+from .runner.opponent_keys import resolve_opponent_race_build
 from .models import (
     CustomBot,
     Match,
@@ -876,15 +877,16 @@ def start_blizzard_ai_match(
     if friendly_race:
         match_obj.friendly_race = friendly_race
         match_obj.save(update_fields=['friendly_race'])
-    log_file = os.path.join(logs_dir, f'{match_id}_{race}_{build}.log')
+    race_key, build_key = resolve_opponent_race_build(race, build)
+    log_file = os.path.join(logs_dir, f'{match_id}_{race_key}_{build_key}.log')
 
     command = [
         'docker', 'compose',
         '-f', 'docker-compose.vs_computer.yml',
         '-p', f'match_{match_id}',
         'run', '--rm', '--no-deps',
-        '-e', f'RACE={race}',
-        '-e', f'BUILD={build}',
+        '-e', f'RACE={race_key}',
+        '-e', f'BUILD={build_key}',
         '-e', f'MATCH_ID={match_id}',
         '-e', f'DIFFICULTY={difficulty}',
         '-e', f'MAP_NAME={match_obj.map_name}',
