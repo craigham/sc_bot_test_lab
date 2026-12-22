@@ -23,7 +23,32 @@ SECRET_KEY = os.environ.get(
 
 DEBUG = True
 
-ALLOWED_HOSTS = ['*']
+# '*' covers LAN (e.g. 192.168.1.15) and the HTTPS reverse-proxy host.
+# Override with comma-separated hosts via ALLOWED_HOSTS if needed.
+_allowed_hosts_env = os.environ.get('ALLOWED_HOSTS', '').strip()
+ALLOWED_HOSTS = (
+    [h.strip() for h in _allowed_hosts_env.split(',') if h.strip()]
+    if _allowed_hosts_env
+    else ['*']
+)
+
+# Behind the HTTPS reverse proxy, trust X-Forwarded-Proto so request.is_secure()
+# is correct. Local LAN HTTP (no proxy header) is unaffected.
+SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+
+
+def parse_comma_separated_origins(raw_value: str | None) -> list[str]:
+    """Parse a comma-separated origins string into a cleaned list."""
+    if not raw_value:
+        return []
+    return [origin.strip() for origin in raw_value.split(',') if origin.strip()]
+
+
+# Django 4+ Origin check for HTTPS POSTs. Set by Ansible (or locally) via
+# DJANGO_CSRF_TRUSTED_ORIGINS — no deployment hostnames are hardcoded here.
+CSRF_TRUSTED_ORIGINS = parse_comma_separated_origins(
+    os.environ.get('DJANGO_CSRF_TRUSTED_ORIGINS')
+)
 
 INSTALLED_APPS = [
     'django.contrib.admin',
